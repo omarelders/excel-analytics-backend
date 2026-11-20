@@ -21,7 +21,7 @@ from constants import CHANGEABLE_STATUSES, TARGET_STATUSES, ALL_STATUSES, STATUS
 from dependencies import limiter, configure_proxy_trust
 
 # Import routers
-from routers import shipments, payments, notes, content, notifications, auth
+from routers import shipments, payments, notes, content, notifications, auth, formula_cogs
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -382,3 +382,6 @@ app.include_router(notifications.router)
 
 # Auth router - login/logout/session management
 app.include_router(auth.router)
+
+# Formula COGS router - optional formula/material persistence
+app.include_router(formula_cogs.router)
