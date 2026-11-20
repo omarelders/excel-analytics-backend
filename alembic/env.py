@@ -37,6 +37,12 @@ from database import (
     User,
     UserSession,
     PushSubscription,
+    FormulaMaterial,
+    FormulaMaterialPrice,
+    FormulaProduct,
+    FormulaProductCost,
+    FormulaVersion,
+    FormulaRow,
 )
 
 # Set target metadata for autogenerate

@@ -1,6 +1,24 @@
 import os
 from datetime import datetime
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Float, ForeignKey, Text, text, Boolean, LargeBinary
+from sqlalchemy import (
+    create_engine,
+    Column,
+    Integer,
+    String,
+    DateTime,
+    Float,
+    Numeric,
+    ForeignKey,
+    ForeignKeyConstraint,
+    PrimaryKeyConstraint,
+    UniqueConstraint,
+    CheckConstraint,
+    Index,
+    Text,
+    text,
+    Boolean,
+    LargeBinary,
+)
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 from dotenv import load_dotenv
 
@@ -255,6 +273,169 @@ class UserSession(Base):
 
     # Many-to-One back to User
     user = relationship("User", back_populates="sessions")
+
+
+class FormulaMaterial(Base):
+    """Raw material inputs for Formula COGS calculator (no derived totals)."""
+    __tablename__ = "materials"
+
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(String(128), nullable=False)
+    name = Column(String(255), nullable=False)
+    unit = Column(String(16), nullable=False)
+    density = Column(Numeric(12, 4), nullable=False)
+    supplier = Column(String(255), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_id", "id", name="pk_materials"),
+        CheckConstraint("unit IN ('g', 'ml')", name="ck_materials_unit"),
+        CheckConstraint("density > 0", name="ck_materials_density_positive"),
+        Index("ix_materials_owner_id", "owner_id"),
+    )
+
+
+class FormulaMaterialPrice(Base):
+    """Append-only price history per material; latest effective_from is active."""
+    __tablename__ = "material_prices"
+
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(String(128), nullable=False)
+    material_id = Column(String(128), nullable=False)
+    pack_qty = Column(Numeric(12, 4), nullable=False)
+    pack_price = Column(Numeric(12, 4), nullable=False)
+    effective_from = Column(DateTime, nullable=False, default=datetime.utcnow)
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_id", "id", name="pk_material_prices"),
+        ForeignKeyConstraint(
+            ["owner_id", "material_id"],
+            ["materials.owner_id", "materials.id"],
+            ondelete="CASCADE",
+            name="fk_material_prices_material",
+        ),
+        CheckConstraint("pack_qty >= 0", name="ck_material_prices_pack_qty_nonneg"),
+        CheckConstraint("pack_price >= 0", name="ck_material_prices_pack_price_nonneg"),
+        Index("ix_material_prices_lookup", "owner_id", "material_id", "effective_from"),
+    )
+
+
+class FormulaProduct(Base):
+    """Finished product formula settings (fill target, optional measured fill, selling price)."""
+    __tablename__ = "products"
+
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(String(128), nullable=False)
+    name = Column(String(255), nullable=False)
+    sell_unit = Column(String(16), nullable=False)
+    fill_amount = Column(Numeric(12, 4), nullable=False)
+    measured_fill_g = Column(Numeric(12, 4), nullable=True)
+    selling_price = Column(Numeric(12, 4), nullable=False, default=0)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_id", "id", name="pk_products"),
+        CheckConstraint("sell_unit IN ('g', 'ml')", name="ck_products_sell_unit"),
+        CheckConstraint("fill_amount >= 0", name="ck_products_fill_amount_nonneg"),
+        CheckConstraint(
+            "measured_fill_g IS NULL OR measured_fill_g >= 0",
+            name="ck_products_measured_fill_g_nonneg",
+        ),
+        CheckConstraint("selling_price >= 0", name="ck_products_selling_price_nonneg"),
+        Index("ix_products_owner_id", "owner_id"),
+    )
+
+
+class FormulaProductCost(Base):
+    """Per-piece extra cost inputs (packaging, stickers) for a product."""
+    __tablename__ = "product_costs"
+
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(String(128), nullable=False)
+    product_id = Column(String(128), nullable=False)
+    label = Column(String(128), nullable=False)
+    amount_per_piece = Column(Numeric(12, 4), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_id", "id", name="pk_product_costs"),
+        ForeignKeyConstraint(
+            ["owner_id", "product_id"],
+            ["products.owner_id", "products.id"],
+            ondelete="CASCADE",
+            name="fk_product_costs_product",
+        ),
+        UniqueConstraint("owner_id", "product_id", "label", name="uq_product_costs_owner_product_label"),
+        CheckConstraint("amount_per_piece >= 0", name="ck_product_costs_amount_nonneg"),
+    )
+
+
+class FormulaVersion(Base):
+    """Formula version header per product (Phase 1 maintains one draft version)."""
+    __tablename__ = "formula_versions"
+
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(String(128), nullable=False)
+    product_id = Column(String(128), nullable=False)
+    version_no = Column(Integer, nullable=False, default=1)
+    status = Column(String(32), nullable=False, default="draft")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_id", "id", name="pk_formula_versions"),
+        ForeignKeyConstraint(
+            ["owner_id", "product_id"],
+            ["products.owner_id", "products.id"],
+            ondelete="CASCADE",
+            name="fk_formula_versions_product",
+        ),
+        UniqueConstraint("owner_id", "product_id", "version_no", name="uq_formula_versions_owner_product_ver"),
+        CheckConstraint("version_no >= 1", name="ck_formula_versions_version_no_positive"),
+    )
+
+
+class FormulaRow(Base):
+    """Ingredient row inside a formula version; ON DELETE RESTRICT guards in-use materials."""
+    __tablename__ = "formula_rows"
+
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(String(128), nullable=False)
+    formula_version_id = Column(String(128), nullable=False)
+    material_id = Column(String(128), nullable=False)
+    phase = Column(String(128), nullable=False, default="Active")
+    pct = Column(Numeric(7, 4), nullable=False)
+    is_trace = Column(Boolean, nullable=False, default=False)
+    note = Column(Text, nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_id", "id", name="pk_formula_rows"),
+        ForeignKeyConstraint(
+            ["owner_id", "formula_version_id"],
+            ["formula_versions.owner_id", "formula_versions.id"],
+            ondelete="CASCADE",
+            name="fk_formula_rows_version",
+        ),
+        ForeignKeyConstraint(
+            ["owner_id", "material_id"],
+            ["materials.owner_id", "materials.id"],
+            ondelete="RESTRICT",
+            name="fk_formula_rows_material",
+        ),
+        CheckConstraint("pct >= 0 AND pct <= 100", name="ck_formula_rows_pct_range"),
+        CheckConstraint("sort_order >= 0", name="ck_formula_rows_sort_order_nonneg"),
+        Index("ix_formula_rows_version_order", "owner_id", "formula_version_id", "sort_order"),
+    )
 
 
 def create_tables():

@@ -1126,13 +1126,15 @@ def test_swagger_docs_csp_compatibility():
 
 
 def test_alembic_migrations_chain():
-    """Verify Alembic migration chain contains baseline and 002 auth tables migration"""
+    """Verify Alembic migration chain contains baseline, 002 auth, and 003 formula COGS"""
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert "002_user_roles_and_auth" in heads
+    assert heads == ["003_formula_cogs_tables"]
+    revisions = {rev.revision for rev in script.walk_revisions()}
+    assert {"001_baseline", "002_user_roles_and_auth", "003_formula_cogs_tables"}.issubset(revisions)
 
 
 # ============================================================================
