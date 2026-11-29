@@ -9,7 +9,7 @@ It creates all tables if they don't exist (safe for existing databases).
 """
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy import inspect
 
@@ -18,6 +18,13 @@ revision: str = '001_baseline'
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
+
+
+def _is_offline() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except Exception:
+        return False
 
 
 def table_exists(conn, table_name):
@@ -33,6 +40,8 @@ def table_exists(conn, table_name):
     can see - and this is the first revision that runs on the live database, so
     a wrong answer here is wrong for everything after it too.
     """
+    if _is_offline():
+        return False
     return bool(inspect(conn).has_table(table_name))
 
 
@@ -42,6 +51,8 @@ def column_exists(conn, table_name, column_name):
     False when the table does not exist at all, so callers can check a table and
     its columns independently without the inspector raising.
     """
+    if _is_offline():
+        return False
     if not inspect(conn).has_table(table_name):
         return False
     return any(column["name"] == column_name for column in inspect(conn).get_columns(table_name))
@@ -252,4 +263,4 @@ def downgrade() -> None:
     We don't support downgrading the baseline migration
     as it would destroy all data.
     """
-    pass
+    raise NotImplementedError("001_baseline cannot be automatically downgraded")

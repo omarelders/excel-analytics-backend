@@ -3,6 +3,7 @@ Gold Road API - Main Application
 Refactored to use modular routers for better maintainability
 """
 import os
+import math
 import logging
 import ipaddress
 import socket
@@ -12,6 +13,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from slowapi import _rate_limit_exceeded_handler
@@ -26,6 +28,11 @@ from routers import shipments, payments, notes, content, notifications, auth, fo
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
+# Read once, at import time: the allow-list, HSTS, lifespan schema hook, and
+# optional docs disablement are frozen with the app.
+is_production = os.getenv("ENV") == "production"
+disable_docs = os.getenv("DISABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -34,23 +41,31 @@ async def lifespan(app: FastAPI):
     try:
         import defusedxml
         defusedxml.defuse_stdlib()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to defuse XML stdlib with defusedxml: %s", exc)
 
-    # Startup: Create database tables
-    from database import create_tables
-    create_tables()
+    # Startup: Create database tables only in non-production or SQLite (e.g. tests).
+    # Production Postgres schemas and RLS policies are managed by Alembic migrations.
+    import database
+    is_sqlite = (
+        (database.DATABASE_URL or "").startswith("sqlite")
+        or (database.engine is not None and database.engine.dialect.name == "sqlite")
+    )
+    if not is_production or is_sqlite:
+        database.create_tables()
     yield
     # Shutdown: cleanup code would go here if needed
 
 
-app = FastAPI(title="Gold Road API", lifespan=lifespan)
+app = FastAPI(
+    title="Gold Road API",
+    lifespan=lifespan,
+    docs_url=None if disable_docs else "/docs",
+    redoc_url=None if disable_docs else "/redoc",
+    openapi_url=None if disable_docs else "/openapi.json",
+)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-# Read once, at import time: the allow-list below is frozen with the app, and
-# the secure-cookie default in routers/auth.py reads the same variable.
-is_production = os.getenv("ENV") == "production"
 
 # ============================================================================
 # CORS Configuration: localhost origins only when ENV != 'production'
@@ -187,6 +202,51 @@ logger.info(
 
 cors_origins = build_cors_origins(is_production, os.environ.get("CORS_ORIGINS", ""))
 
+
+class UnhandledExceptionMiddleware:
+    """Inner ASGI middleware catching unhandled exceptions before CORS & SecurityHeaders.
+
+    In Starlette, middleware added earlier sits INSIDE middleware added later.
+    Mounting this before CORSMiddleware and SecurityHeadersMiddleware converts
+    unhandled route exceptions into a generic JSON 500 response inside the stack
+    so the response flows back out through both CORSMiddleware and
+    SecurityHeadersMiddleware, ensuring 500s never drop CORS or security headers.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def _send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except Exception as exc:
+            if response_started:
+                raise
+            logger.exception("Unhandled server error: %s", exc)
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "Internal server error"},
+            )
+            await response(scope, receive, send)
+
+
+# Middleware registration order (innermost -> outermost):
+#   UnhandledExceptionMiddleware -> GZipMiddleware -> CORSMiddleware -> SecurityHeadersMiddleware
+app.add_middleware(UnhandledExceptionMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -284,7 +344,8 @@ def _is_docs_surface(path: str) -> bool:
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response = await call_next(request)
-        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
+        if is_production:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -306,7 +367,32 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 
-# Global Exception Handler — hide internal error traces from clients
+def _sanitize_validation_errors(value):
+    """Ensure FastAPI RequestValidationError payloads contain only JSON-compliant values."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, BaseException):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_validation_errors(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_validation_errors(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _sanitize_validation_errors(exc.errors())},
+    )
+
+
+# Global Exception Handler — fallback safety net if anything escapes inner middleware
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, RateLimitExceeded):
@@ -320,7 +406,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, RequestValidationError):
         return JSONResponse(
             status_code=422,
-            content={"detail": exc.errors()},
+            content={"detail": _sanitize_validation_errors(exc.errors())},
         )
     logger.exception(f"Unhandled server error: {exc}")
     return JSONResponse(

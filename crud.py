@@ -1,10 +1,19 @@
-from datetime import datetime
+from datetime import date, datetime, timezone
 import math
+import re
 
 import pandas as pd
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database import Shipment, UploadedFile
+
+
+class UploadValidationError(ValueError):
+    """Raised when an uploaded shipment batch has no valid/unique rows to insert."""
+
+
+_NUMERIC_TRAILING_ZERO_RE = re.compile(r"^\d+\.0+$")
 
 
 def _to_mojibake(text: str) -> str:
@@ -154,7 +163,7 @@ def save_upload(db: Session, filename: str, data: list, file_path: str = None):
 
     if len(shipments_to_insert) == 0:
         db.rollback()
-        raise Exception(
+        raise UploadValidationError(
             "No valid shipments to upload. "
             f"Skipped duplicates: {skipped_duplicates}, "
             "and no rows with a valid shipment code remained."
@@ -163,9 +172,14 @@ def save_upload(db: Session, filename: str, data: list, file_path: str = None):
     try:
         db.add_all(shipments_to_insert)
         db.commit()
-    except Exception as e:
+    except IntegrityError as exc:
         db.rollback()
-        raise Exception(f"Database error: {str(e)}. All changes rolled back.")
+        raise UploadValidationError(
+            "One or more shipment codes already exist due to a concurrent upload. Please retry."
+        ) from exc
+    except Exception as exc:
+        db.rollback()
+        raise RuntimeError(f"Database error: {exc}. All changes rolled back.") from exc
 
     return {
         "file_id": db_file.id,
@@ -174,25 +188,38 @@ def save_upload(db: Session, filename: str, data: list, file_path: str = None):
     }
 
 
+def _normalize_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def parse_date(date_val):
     """
-    Robustly parse date from various formats.
-    Handles pandas Timestamp, datetime, excel serial dates, and string dates.
+    Robustly parse date from various formats into naive UTC datetime.
+    Handles pandas Timestamp, datetime, date, excel serial dates, and string dates.
     """
+    if isinstance(date_val, bool):
+        return None
     if date_val is None or pd.isna(date_val):
         return None
 
     if isinstance(date_val, pd.Timestamp):
-        return date_val.to_pydatetime()
+        return _normalize_dt(date_val.to_pydatetime())
 
     if isinstance(date_val, datetime):
-        return date_val
+        return _normalize_dt(date_val)
+
+    if isinstance(date_val, date):
+        return datetime(date_val.year, date_val.month, date_val.day)
 
     if isinstance(date_val, (int, float)):
+        if not math.isfinite(date_val):
+            return None
         # Excel serial date fallback
         try:
             parsed = pd.to_datetime(date_val, unit="D", origin="1899-12-30")
-            return None if pd.isna(parsed) else parsed.to_pydatetime()
+            return None if pd.isna(parsed) else _normalize_dt(parsed.to_pydatetime())
         except Exception:
             return None
 
@@ -214,9 +241,9 @@ def parse_date(date_val):
             except ValueError:
                 continue
         try:
-            parsed = pd.to_datetime(date_val)
+            parsed = pd.to_datetime(date_val, dayfirst=True)
             if not pd.isna(parsed):
-                return parsed.to_pydatetime()
+                return _normalize_dt(parsed.to_pydatetime())
         except Exception:
             pass
         return None
@@ -232,7 +259,7 @@ def clean_float(val):
             val = val.replace(",", "").strip()
         res = float(val)
         return res if math.isfinite(res) else 0.0
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return 0.0
 
 
@@ -242,15 +269,25 @@ def clean_int(val):
     try:
         if isinstance(val, str):
             val = val.replace(",", "").strip()
-        return int(float(val))
-    except (ValueError, TypeError):
+        f = float(val)
+        if not math.isfinite(f):
+            return 0
+        return int(f)
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 
 def clean_str(val):
-    if pd.isna(val) or val is None:
+    if val is None or pd.isna(val):
         return None
-    if isinstance(val, float) and val.is_integer():
-        return str(int(val))
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        if val.is_integer():
+            return str(int(val))
     s = str(val).strip()
-    return s if s else None
+    if not s:
+        return None
+    if _NUMERIC_TRAILING_ZERO_RE.match(s):
+        s = s.split(".", 1)[0]
+    return s

@@ -76,7 +76,7 @@ def promote_user(db, username: str) -> str:
             f"User '{username}' does not exist. Run '{LIST_HINT}' to see the available usernames."
         )
 
-    if bool(getattr(user, "is_admin", False)) or getattr(user, "role", "user") == ADMIN_ROLE:
+    if bool(getattr(user, "is_admin", False)) and getattr(user, "role", "user") == ADMIN_ROLE:
         return (
             f"[INFO] user '{username}' is already admin "
             f"(role='{ADMIN_ROLE}', is_admin=true) - nothing changed."

@@ -502,7 +502,7 @@ def test_upload_magic_bytes_and_chunked_validation():
     salt = bcrypt.gensalt()
     pw_hash = bcrypt.hashpw(b"validpass123", salt).decode("utf-8")
     db = TestSessionLocal()
-    test_user = User(username="uploader_user", password_hash=pw_hash)
+    test_user = User(username="uploader_user", password_hash=pw_hash, role="admin", is_admin=True)
     db.add(test_user)
     db.commit()
     db.close()
@@ -556,7 +556,7 @@ def test_upload_size_limit_and_empty_file():
     salt = bcrypt.gensalt()
     pw_hash = bcrypt.hashpw(b"securepass99", salt).decode("utf-8")
     db = TestSessionLocal()
-    test_user = User(username="size_user", password_hash=pw_hash)
+    test_user = User(username="size_user", password_hash=pw_hash, role="admin", is_admin=True)
     db.add(test_user)
     db.commit()
     db.close()
@@ -614,7 +614,7 @@ def test_corrupt_zip_upload_cleanup():
     salt = bcrypt.gensalt()
     pw_hash = bcrypt.hashpw(b"securepass99", salt).decode("utf-8")
     db = TestSessionLocal()
-    test_user = User(username="corrupt_tester", password_hash=pw_hash)
+    test_user = User(username="corrupt_tester", password_hash=pw_hash, role="admin", is_admin=True)
     db.add(test_user)
     db.commit()
     db.close()
@@ -1003,6 +1003,12 @@ def test_batched_crud_deduplication():
 
 def test_bounded_pydantic_and_query_limits():
     """Verify limit query parameter enforces le=100 and Pydantic models enforce max lengths"""
+    db = TestSessionLocal()
+    if db.query(User).filter(User.id == 1).first() is None:
+        db.add(User(id=1, username="tester", password_hash="x", role="admin", is_admin=True))
+        db.commit()
+    db.close()
+
     client = TestClient(app)
     app.dependency_overrides[dependencies.get_current_user] = lambda: {"id": 1, "username": "tester", "role": "admin", "is_admin": True}
 
@@ -1126,15 +1132,20 @@ def test_swagger_docs_csp_compatibility():
 
 
 def test_alembic_migrations_chain():
-    """Verify Alembic migration chain contains baseline, 002 auth, and 003 formula COGS"""
+    """Verify Alembic migration chain contains baseline, 002 auth, 003 formula COGS, and 004 audit hardening"""
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["003_formula_cogs_tables"]
+    assert heads == ["004_audit_hardening_and_indexes"]
     revisions = {rev.revision for rev in script.walk_revisions()}
-    assert {"001_baseline", "002_user_roles_and_auth", "003_formula_cogs_tables"}.issubset(revisions)
+    assert {
+        "001_baseline",
+        "002_user_roles_and_auth",
+        "003_formula_cogs_tables",
+        "004_audit_hardening_and_indexes",
+    }.issubset(revisions)
 
 
 # ============================================================================

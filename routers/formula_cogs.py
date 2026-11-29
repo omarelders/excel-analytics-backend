@@ -2,14 +2,15 @@
 Formula COGS Router — Authenticated persistence for raw materials, append-only
 material prices, products, extra per-piece costs, draft formula versions, and rows.
 """
-from datetime import datetime, timedelta
-from decimal import Decimal
+import hashlib
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 
 from dependencies import get_current_user
 
@@ -20,6 +21,8 @@ router = APIRouter(
 )
 
 DECIMAL_4 = Decimal("0.0001")
+MAX_NUMERIC_12_4 = 99_999_999.9999
+ADVISORY_LOCK_NAMESPACE = 918273645
 
 
 class MaterialInUseError(Exception):
@@ -30,7 +33,7 @@ class MaterialIn(BaseModel):
     id: str = Field(..., min_length=1, max_length=128)
     name: str = Field(..., min_length=1, max_length=255)
     unit: Literal["g", "ml"]
-    density: float = Field(..., gt=0)
+    density: float = Field(..., ge=0.0001, le=MAX_NUMERIC_12_4, allow_inf_nan=False)
     supplier: Optional[str] = Field(None, max_length=255)
     is_active: bool = True
 
@@ -38,8 +41,8 @@ class MaterialIn(BaseModel):
 class MaterialPriceIn(BaseModel):
     id: Optional[str] = Field(None, max_length=128)
     material_id: str = Field(..., min_length=1, max_length=128)
-    pack_qty: float = Field(..., ge=0)
-    pack_price: float = Field(..., ge=0)
+    pack_qty: float = Field(..., ge=0, le=MAX_NUMERIC_12_4, allow_inf_nan=False)
+    pack_price: float = Field(..., ge=0, le=MAX_NUMERIC_12_4, allow_inf_nan=False)
     effective_from: Optional[str] = Field(None, max_length=64)
     note: Optional[str] = Field(None, max_length=1000)
 
@@ -48,16 +51,18 @@ class ProductIn(BaseModel):
     id: str = Field(..., min_length=1, max_length=128)
     name: str = Field(..., min_length=1, max_length=255)
     sell_unit: Literal["g", "ml"]
-    fill_amount: float = Field(..., ge=0)
-    measured_fill_g: Optional[float] = Field(None, ge=0)
-    selling_price: float = Field(0, ge=0)
+    fill_amount: float = Field(..., ge=0, le=MAX_NUMERIC_12_4, allow_inf_nan=False)
+    measured_fill_g: Optional[float] = Field(
+        None, ge=0, le=MAX_NUMERIC_12_4, allow_inf_nan=False
+    )
+    selling_price: float = Field(0, ge=0, le=MAX_NUMERIC_12_4, allow_inf_nan=False)
 
 
 class ProductCostIn(BaseModel):
     id: Optional[str] = Field(None, max_length=128)
     product_id: str = Field(..., min_length=1, max_length=128)
     label: str = Field(..., min_length=1, max_length=128)
-    amount_per_piece: float = Field(..., ge=0)
+    amount_per_piece: float = Field(..., ge=0, le=MAX_NUMERIC_12_4, allow_inf_nan=False)
 
 
 class FormulaVersionIn(BaseModel):
@@ -72,7 +77,7 @@ class FormulaRowIn(BaseModel):
     formula_version_id: str = Field(..., min_length=1, max_length=128)
     material_id: str = Field(..., min_length=1, max_length=128)
     phase: str = Field("Active", min_length=1, max_length=128)
-    pct: float = Field(..., ge=0, le=100)
+    pct: float = Field(..., ge=0, le=100, allow_inf_nan=False)
     is_trace: bool = False
     note: Optional[str] = Field(None, max_length=1000)
     sort_order: int = Field(0, ge=0)
@@ -100,10 +105,53 @@ def _prepare_db_session(db, owner_id: int) -> None:
         db.execute(text("PRAGMA foreign_keys = ON"))
 
 
+def _acquire_owner_lock(db, owner_id: int) -> None:
+    """Serialize concurrent writes per owner within the active transaction."""
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": ADVISORY_LOCK_NAMESPACE + int(owner_id)},
+        )
+    elif dialect == "sqlite":
+        db.execute(text("SELECT 1"))
+
+
+def _bounded_id(prefix: str, suffix: str, max_len: int = 128) -> str:
+    """Build a deterministic composite ID guaranteed to fit within VARCHAR(max_len)."""
+    candidate = f"{prefix}:{suffix}"
+    if len(candidate) <= max_len:
+        return candidate
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:16]
+    tail = f":{digest}:{suffix}" if len(suffix) <= 32 else f":{digest}"
+    head_len = max(1, max_len - len(tail))
+    return f"{prefix[:head_len]}{tail}"[:max_len]
+
+
 def _format_ts(dt: Optional[datetime]) -> Optional[str]:
     if dt is None:
         return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_iso_ts(raw: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a naive UTC datetime (or None)."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def _to_dec4(value: float | Decimal) -> Decimal:
@@ -266,18 +314,30 @@ def _serialize_snapshot(db, owner_id: int) -> dict:
 
 
 def _pick_latest_incoming_prices(price_rows: list[MaterialPriceIn]) -> dict[str, MaterialPriceIn]:
+    """Select the newest incoming price per material using parsed UTC timestamps.
+
+    Rows with effective_from=None (freshly edited pending prices) outrank dated rows.
+    """
     latest_by_mat: dict[str, MaterialPriceIn] = {}
-    latest_ts_by_mat: dict[str, str] = {}
-    for price in price_rows:
-        eff_key = price.effective_from or ""
-        prev_key = latest_ts_by_mat.get(price.material_id)
-        if prev_key is None or eff_key >= prev_key:
+    latest_key_by_mat: dict[str, tuple[int, datetime, int]] = {}
+    for idx, price in enumerate(price_rows):
+        parsed_dt = _parse_iso_ts(price.effective_from)
+        # (1, ...) for pending/undated prices beats (0, dt, ...) for dated rows
+        rank = (1, datetime.min, idx) if parsed_dt is None else (0, parsed_dt, idx)
+        prev_rank = latest_key_by_mat.get(price.material_id)
+        if prev_rank is None or rank >= prev_rank:
             latest_by_mat[price.material_id] = price
-            latest_ts_by_mat[price.material_id] = eff_key
+            latest_key_by_mat[price.material_id] = rank
     return latest_by_mat
 
 
-def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts: datetime) -> None:
+def _write_snapshot(
+    db,
+    owner_id: int,
+    payload: FormulaCogsSaveRequest,
+    save_ts: datetime,
+    preserve_price_history: bool = False,
+) -> None:
     from database import (
         FormulaMaterial,
         FormulaMaterialPrice,
@@ -322,55 +382,113 @@ def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts:
             )
     db.flush()
 
-    # 2. Append-only material_prices: never overwrite historical rows
-    latest_incoming_prices = _pick_latest_incoming_prices(payload.material_prices)
-    for mat in payload.materials:
-        incoming_price = latest_incoming_prices.get(mat.id)
-        if incoming_price is None:
-            continue
-        existing_prices = (
-            db.query(FormulaMaterialPrice)
-            .filter(
-                FormulaMaterialPrice.owner_id == owner_id,
-                FormulaMaterialPrice.material_id == mat.id,
+    # 2. Material prices: bulk-fetch existing rows (eliminating N+1 query)
+    all_existing_prices = (
+        db.query(FormulaMaterialPrice)
+        .filter(FormulaMaterialPrice.owner_id == owner_id)
+        .order_by(FormulaMaterialPrice.effective_from.desc(), FormulaMaterialPrice.id.desc())
+        .all()
+    )
+    prices_by_mat: dict[str, list] = {}
+    used_price_ids: set[str] = set()
+    for p in all_existing_prices:
+        prices_by_mat.setdefault(p.material_id, []).append(p)
+        used_price_ids.add(p.id)
+
+    if preserve_price_history:
+        # One-time import: preserve all historical material_prices in chronological order
+        valid_mat_ids = {m.id for m in payload.materials}
+        incoming_by_mat: dict[str, list[tuple[int, Optional[datetime], MaterialPriceIn]]] = {}
+        for idx, p in enumerate(payload.material_prices):
+            if p.material_id not in valid_mat_ids:
+                continue
+            incoming_by_mat.setdefault(p.material_id, []).append(
+                (idx, _parse_iso_ts(p.effective_from), p)
             )
-            .order_by(FormulaMaterialPrice.effective_from.desc(), FormulaMaterialPrice.id.desc())
-            .all()
-        )
-        latest_db = existing_prices[0] if existing_prices else None
-        new_qty = _to_dec4(incoming_price.pack_qty)
-        new_price = _to_dec4(incoming_price.pack_price)
-        changed = (
-            latest_db is None
-            or Decimal(latest_db.pack_qty).quantize(DECIMAL_4) != new_qty
-            or Decimal(latest_db.pack_price).quantize(DECIMAL_4) != new_price
-        )
-        if changed:
-            used_ids = {p.id for p in existing_prices}
-            seq = len(existing_prices) + 1
-            price_id = f"{mat.id}:p{seq}"
-            while price_id in used_ids:
+
+        for mat in payload.materials:
+            mat_entries = incoming_by_mat.get(mat.id, [])
+            if not mat_entries:
+                continue
+            # Dated entries chronologically first, undated entries last in payload order
+            mat_entries.sort(key=lambda item: (0 if item[1] is not None else 1, item[1] or datetime.max, item[0]))
+            seq = len(prices_by_mat.get(mat.id, []))
+            last_eff_dt: Optional[datetime] = None
+            for _idx, parsed_dt, incoming_price in mat_entries:
                 seq += 1
-                price_id = f"{mat.id}:p{seq}"
-            effective_dt = save_ts
-            if latest_db is not None and effective_dt <= latest_db.effective_from:
-                effective_dt = latest_db.effective_from + timedelta(microseconds=1)
-            db.add(
-                FormulaMaterialPrice(
-                    owner_id=owner_id,
-                    id=price_id,
-                    material_id=mat.id,
-                    pack_qty=new_qty,
-                    pack_price=new_price,
-                    effective_from=effective_dt,
-                    note=incoming_price.note,
-                    created_at=save_ts,
-                    updated_at=save_ts,
+                if incoming_price.id and incoming_price.id not in used_price_ids:
+                    price_id = incoming_price.id
+                else:
+                    price_id = _bounded_id(mat.id, f"p{seq}")
+                    while price_id in used_price_ids:
+                        seq += 1
+                        price_id = _bounded_id(mat.id, f"p{seq}")
+                used_price_ids.add(price_id)
+
+                if parsed_dt is not None:
+                    effective_dt = parsed_dt
+                else:
+                    effective_dt = save_ts
+                    if last_eff_dt is not None and effective_dt <= last_eff_dt:
+                        effective_dt = last_eff_dt + timedelta(microseconds=1)
+                last_eff_dt = effective_dt
+
+                db.add(
+                    FormulaMaterialPrice(
+                        owner_id=owner_id,
+                        id=price_id,
+                        material_id=mat.id,
+                        pack_qty=_to_dec4(incoming_price.pack_qty),
+                        pack_price=_to_dec4(incoming_price.pack_price),
+                        effective_from=effective_dt,
+                        note=incoming_price.note,
+                        created_at=save_ts,
+                        updated_at=save_ts,
+                    )
                 )
+    else:
+        # Append-only material_prices: never overwrite historical rows
+        latest_incoming_prices = _pick_latest_incoming_prices(payload.material_prices)
+        for mat in payload.materials:
+            incoming_price = latest_incoming_prices.get(mat.id)
+            if incoming_price is None:
+                continue
+            existing_prices = prices_by_mat.get(mat.id, [])
+            latest_db = existing_prices[0] if existing_prices else None
+            new_qty = _to_dec4(incoming_price.pack_qty)
+            new_price = _to_dec4(incoming_price.pack_price)
+            changed = (
+                latest_db is None
+                or Decimal(latest_db.pack_qty).quantize(DECIMAL_4) != new_qty
+                or Decimal(latest_db.pack_price).quantize(DECIMAL_4) != new_price
+                or (latest_db.note or "") != (incoming_price.note or "")
             )
+            if changed:
+                seq = len(existing_prices) + 1
+                price_id = _bounded_id(mat.id, f"p{seq}")
+                while price_id in used_price_ids:
+                    seq += 1
+                    price_id = _bounded_id(mat.id, f"p{seq}")
+                used_price_ids.add(price_id)
+                effective_dt = save_ts
+                if latest_db is not None and effective_dt <= latest_db.effective_from:
+                    effective_dt = latest_db.effective_from + timedelta(microseconds=1)
+                db.add(
+                    FormulaMaterialPrice(
+                        owner_id=owner_id,
+                        id=price_id,
+                        material_id=mat.id,
+                        pack_qty=new_qty,
+                        pack_price=new_price,
+                        effective_from=effective_dt,
+                        note=incoming_price.note,
+                        created_at=save_ts,
+                        updated_at=save_ts,
+                    )
+                )
     db.flush()
 
-    # 3. Upsert products, product_costs, and formula_versions
+    # 3. Upsert products and product_costs
     existing_products = {
         p.id: p for p in db.query(FormulaProduct).filter(FormulaProduct.owner_id == owner_id).all()
     }
@@ -411,11 +529,13 @@ def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts:
         for c in db.query(FormulaProductCost).filter(FormulaProductCost.owner_id == owner_id).all()
     }
     incoming_cost_keys = {(c.product_id, c.label) for c in payload.product_costs}
-    for key, cost_obj in existing_costs.items():
+    for key, cost_obj in list(existing_costs.items()):
         if key not in incoming_cost_keys:
             db.delete(cost_obj)
+            del existing_costs[key]
     db.flush()
 
+    used_cost_ids = {c.id for c in existing_costs.values()}
     for cost in payload.product_costs:
         key = (cost.product_id, cost.label)
         existing_cost = existing_costs.get(key)
@@ -423,10 +543,17 @@ def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts:
             existing_cost.amount_per_piece = _to_dec4(cost.amount_per_piece)
             existing_cost.updated_at = save_ts
         else:
+            cost_id = cost.id or _bounded_id(cost.product_id, cost.label)
+            if cost_id in used_cost_ids:
+                seq = 1
+                while _bounded_id(cost.product_id, f"{cost.label}:{seq}") in used_cost_ids:
+                    seq += 1
+                cost_id = _bounded_id(cost.product_id, f"{cost.label}:{seq}")
+            used_cost_ids.add(cost_id)
             db.add(
                 FormulaProductCost(
                     owner_id=owner_id,
-                    id=cost.id or f"{cost.product_id}:{cost.label}",
+                    id=cost_id,
                     product_id=cost.product_id,
                     label=cost.label,
                     amount_per_piece=_to_dec4(cost.amount_per_piece),
@@ -434,10 +561,31 @@ def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts:
                     updated_at=save_ts,
                 )
             )
+    db.flush()
 
+    # 4. Delete removed formula_rows and orphaned formula_versions BEFORE upserting versions
+    # so unique constraint (owner_id, product_id, version_no) never collides on replacement.
     existing_versions = {
         v.id: v for v in db.query(FormulaVersion).filter(FormulaVersion.owner_id == owner_id).all()
     }
+    incoming_version_ids = {v.id for v in payload.formula_versions}
+    orphan_version_ids = set(existing_versions.keys()) - incoming_version_ids
+
+    existing_rows = {
+        r.id: r for r in db.query(FormulaRow).filter(FormulaRow.owner_id == owner_id).all()
+    }
+    incoming_row_ids = {r.id for r in payload.formula_rows}
+    for row_id in list(existing_rows.keys()):
+        row_obj = existing_rows[row_id]
+        if row_id not in incoming_row_ids or row_obj.formula_version_id in orphan_version_ids:
+            db.delete(row_obj)
+            del existing_rows[row_id]
+    db.flush()
+
+    for ver_id in orphan_version_ids:
+        db.delete(existing_versions[ver_id])
+    db.flush()
+
     for ver in payload.formula_versions:
         existing_ver = existing_versions.get(ver.id)
         if existing_ver is not None:
@@ -459,16 +607,7 @@ def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts:
             )
     db.flush()
 
-    # 4. Sync formula_rows atomically before checking unused material deletions
-    existing_rows = {
-        r.id: r for r in db.query(FormulaRow).filter(FormulaRow.owner_id == owner_id).all()
-    }
-    incoming_row_ids = {r.id for r in payload.formula_rows}
-    for row_id, row_obj in existing_rows.items():
-        if row_id not in incoming_row_ids:
-            db.delete(row_obj)
-    db.flush()
-
+    # 5. Upsert formula_rows before checking unused material deletions
     for row in payload.formula_rows:
         existing_row = existing_rows.get(row.id)
         if existing_row is not None:
@@ -498,14 +637,14 @@ def _write_snapshot(db, owner_id: int, payload: FormulaCogsSaveRequest, save_ts:
             )
     db.flush()
 
-    # 5. Remove deleted products (if any)
+    # 6. Remove deleted products (if any)
     incoming_product_ids = {p.id for p in payload.products}
     for prod_id, prod_obj in existing_products.items():
         if prod_id not in incoming_product_ids:
             db.delete(prod_obj)
     db.flush()
 
-    # 6. Remove deleted materials; ON DELETE RESTRICT rejects in-use deletions
+    # 7. Remove deleted materials; ON DELETE RESTRICT rejects in-use deletions
     incoming_material_ids = {m.id for m in payload.materials}
     for mat_id, mat_obj in existing_materials.items():
         if mat_id not in incoming_material_ids:
@@ -543,6 +682,7 @@ def save_formula_cogs(
     db = SessionLocal()
     try:
         _prepare_db_session(db, owner_id)
+        _acquire_owner_lock(db, owner_id)
         has_existing = (
             db.query(FormulaMaterial.id).filter(FormulaMaterial.owner_id == owner_id).first() is not None
             or db.query(FormulaProduct.id).filter(FormulaProduct.owner_id == owner_id).first() is not None
@@ -567,6 +707,7 @@ def save_formula_cogs(
 
         _write_snapshot(db, owner_id, payload, save_ts)
         db.commit()
+        _prepare_db_session(db, owner_id)
         return _serialize_snapshot(db, owner_id)
     except HTTPException:
         raise
@@ -579,7 +720,7 @@ def save_formula_cogs(
                 "message": str(exc),
             },
         )
-    except IntegrityError:
+    except (IntegrityError, DataError, InvalidOperation):
         db.rollback()
         raise HTTPException(status_code=422, detail="Formula data failed database validation.")
     finally:
@@ -598,6 +739,7 @@ def import_formula_cogs(
     db = SessionLocal()
     try:
         _prepare_db_session(db, owner_id)
+        _acquire_owner_lock(db, owner_id)
         has_existing = (
             db.query(FormulaMaterial.id).filter(FormulaMaterial.owner_id == owner_id).first() is not None
             or db.query(FormulaProduct.id).filter(FormulaProduct.owner_id == owner_id).first() is not None
@@ -611,8 +753,9 @@ def import_formula_cogs(
             }
 
         save_ts = datetime.utcnow()
-        _write_snapshot(db, owner_id, payload, save_ts)
+        _write_snapshot(db, owner_id, payload, save_ts, preserve_price_history=True)
         db.commit()
+        _prepare_db_session(db, owner_id)
         snapshot = _serialize_snapshot(db, owner_id)
         return {
             "imported": True,
@@ -621,7 +764,7 @@ def import_formula_cogs(
         }
     except HTTPException:
         raise
-    except IntegrityError:
+    except (IntegrityError, DataError, InvalidOperation):
         db.rollback()
         raise HTTPException(status_code=422, detail="Imported formula data failed database validation.")
     finally:

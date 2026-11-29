@@ -6,7 +6,7 @@ Create Date: 2026-11-20
 
 """
 from typing import Sequence, Union
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy import inspect, text
 
@@ -26,8 +26,17 @@ FORMULA_COGS_TABLES = (
 )
 
 
+def _is_offline() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except Exception:
+        return False
+
+
 def table_exists(conn, table_name: str) -> bool:
     """Resolve table presence through the active connection's schema."""
+    if _is_offline():
+        return False
     return bool(inspect(conn).has_table(table_name))
 
 
@@ -192,11 +201,11 @@ def upgrade() -> None:
     if conn.dialect.name == 'postgresql':
         for table_name in FORMULA_COGS_TABLES:
             for stmt in rls_statements_for_table(table_name):
-                conn.execute(text(stmt))
+                op.execute(text(stmt))
 
 
 def downgrade() -> None:
     conn = op.get_bind()
     for table_name in reversed(FORMULA_COGS_TABLES):
-        if table_exists(conn, table_name):
+        if _is_offline() or table_exists(conn, table_name):
             op.drop_table(table_name)

@@ -29,6 +29,14 @@ TARGET_STATUSES = [
 # All possible statuses in the system
 ALL_STATUSES = list(set(CHANGEABLE_STATUSES + TARGET_STATUSES))
 
+# Statuses excluded from revenue/total_value calculations
+EXCLUDED_REVENUE_STATUSES = [
+    "مرتجع",
+    "ارتجاع للراسل",
+    "تم الارجاع للراسل",
+    "ملغى",
+]
+
 # Status display colors (for frontend reference)
 STATUS_COLORS = {
     "تم التسليم": "success",

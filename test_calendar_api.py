@@ -27,6 +27,10 @@ def setup_test_db(monkeypatch):
     monkeypatch.setattr(database, "SessionLocal", TestSessionLocal)
     Base.metadata.drop_all(bind=test_engine)
     Base.metadata.create_all(bind=test_engine)
+    db = TestSessionLocal()
+    db.add(database.User(id=1, username="admin", password_hash="x", role="admin", is_admin=True))
+    db.commit()
+    db.close()
     app.dependency_overrides[dependencies.get_current_user] = lambda: {
         "id": 1,
         "username": "admin",

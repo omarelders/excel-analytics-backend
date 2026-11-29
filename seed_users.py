@@ -96,7 +96,7 @@ def seed():
                 # Migration 002 gave every pre-existing user role='user' / is_admin=false,
                 # and seeding never overwrites an existing row. Never leave the operator
                 # with a silent skip: tell them exactly how to get admin back.
-                if getattr(existing, "is_admin", False) or getattr(existing, "role", "user") == "admin":
+                if getattr(existing, "is_admin", False) and getattr(existing, "role", "user") == "admin":
                     print(f"[INFO] User '{username}' exists and already has admin privileges (role='{existing.role}') - skipping overwrite.")
                 else:
                     print(f"[INFO] User '{username}' exists and is role='{existing.role}'; run 'python scripts/promote_admin.py {username}' to grant admin.")
@@ -118,16 +118,19 @@ def seed():
         if db:
             db.rollback()
         print(f"[ERROR] Seeding failed: {e}")
+        raise
     finally:
         if db:
             db.close()
 
 
 if __name__ == "__main__":
-    # An over-long seed password is an operator error worth a non-zero exit code,
-    # not a traceback: the message already says which variable to change.
+    # An over-long seed password or DB/runtime error is worth a non-zero exit code,
+    # without dumping a traceback on operator-facing output.
     try:
         seed()
     except PasswordTooLongError as exc:
         print(f"[ERROR] {exc}")
+        sys.exit(1)
+    except Exception:
         sys.exit(1)

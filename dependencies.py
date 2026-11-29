@@ -2,6 +2,7 @@
 Auth Dependencies — reusable get_current_user, require_admin, and rate limiter
 """
 import hashlib
+import hmac
 import os
 from datetime import datetime
 from fastapi import Request, HTTPException, Depends
@@ -22,7 +23,16 @@ from slowapi import Limiter
 #   unset -> DEFAULT_TRUSTED_PROXY_COUNT (exactly one proxy, the platform router)
 #   0     -> nothing in front is ours; do not believe any forwarded header
 #   N     -> N trusted proxies, each appending the address it received from
+#
+# When PROXY_ORIGIN_SECRET is set, the full TRUSTED_PROXY_COUNT hop chain is
+# only trusted if the request presents a matching X-Proxy-Secret header; calls
+# that bypass the front edge (e.g. direct-to-Heroku traffic) fall back to
+# DIRECT_TRUSTED_PROXY_COUNT (default 1 when TRUSTED_PROXY_COUNT > 1, else 0)
+# so attackers cannot spoof left-hand X-Forwarded-For entries.
 TRUSTED_PROXY_COUNT_ENV = "TRUSTED_PROXY_COUNT"
+DIRECT_TRUSTED_PROXY_COUNT_ENV = "DIRECT_TRUSTED_PROXY_COUNT"
+PROXY_ORIGIN_SECRET_ENV = "PROXY_ORIGIN_SECRET"
+PROXY_ORIGIN_SECRET_HEADER = "x-proxy-secret"
 DEFAULT_TRUSTED_PROXY_COUNT = 1
 
 # Bucket key for a request whose client cannot be attributed: no peer address at
@@ -30,20 +40,25 @@ DEFAULT_TRUSTED_PROXY_COUNT = 1
 UNKNOWN_CLIENT_KEY = "unknown"
 
 
-def _parse_trusted_proxy_count(raw):
-    """Turn a raw TRUSTED_PROXY_COUNT value into a non-negative int, or raise."""
+def _parse_non_negative_int(raw, env_name: str) -> int:
+    """Turn a raw env value into a non-negative int, or raise RuntimeError."""
     try:
         count = int(str(raw).strip())
     except (TypeError, ValueError):
         raise RuntimeError(
-            f"{TRUSTED_PROXY_COUNT_ENV} must be a non-negative integer number of trusted "
+            f"{env_name} must be a non-negative integer number of trusted "
             f"reverse proxies in front of the app, got {raw!r}"
         )
     if count < 0:
         raise RuntimeError(
-            f"{TRUSTED_PROXY_COUNT_ENV} must be a non-negative integer, got {count}"
+            f"{env_name} must be a non-negative integer, got {count}"
         )
     return count
+
+
+def _parse_trusted_proxy_count(raw):
+    """Turn a raw TRUSTED_PROXY_COUNT value into a non-negative int, or raise."""
+    return _parse_non_negative_int(raw, TRUSTED_PROXY_COUNT_ENV)
 
 
 def get_trusted_proxy_count():
@@ -52,6 +67,14 @@ def get_trusted_proxy_count():
     if raw is None:
         return DEFAULT_TRUSTED_PROXY_COUNT
     return _parse_trusted_proxy_count(raw)
+
+
+def get_direct_trusted_proxy_count(trusted: int) -> int:
+    """Trusted hop count for requests without a valid PROXY_ORIGIN_SECRET header."""
+    raw = os.environ.get(DIRECT_TRUSTED_PROXY_COUNT_ENV)
+    if raw is None or not raw.strip():
+        return 1 if trusted > 1 else 0
+    return _parse_non_negative_int(raw, DIRECT_TRUSTED_PROXY_COUNT_ENV)
 
 
 def configure_proxy_trust():
@@ -75,8 +98,43 @@ def configure_proxy_trust():
                 "login limit. Set 0 only if the app is really exposed directly, or N for N "
                 "trusted proxies (Heroku's router is 1)."
             )
-        return DEFAULT_TRUSTED_PROXY_COUNT
-    return _parse_trusted_proxy_count(raw)
+        count = DEFAULT_TRUSTED_PROXY_COUNT
+    else:
+        count = _parse_trusted_proxy_count(raw)
+
+    raw_direct = os.environ.get(DIRECT_TRUSTED_PROXY_COUNT_ENV)
+    if raw_direct is not None and raw_direct.strip():
+        _parse_non_negative_int(raw_direct, DIRECT_TRUSTED_PROXY_COUNT_ENV)
+
+    return count
+
+
+def _extract_forwarded_for_entries(request: Request) -> list[str]:
+    """Read all X-Forwarded-For header instances in order and flatten comma entries."""
+    getlist = getattr(request.headers, "getlist", None)
+    if callable(getlist):
+        raw_headers = getlist("x-forwarded-for")
+    else:
+        single = request.headers.get("x-forwarded-for", "")
+        raw_headers = [single] if single else []
+
+    return [
+        entry.strip()
+        for header_val in raw_headers
+        for entry in header_val.split(",")
+        if entry.strip()
+    ]
+
+
+def _get_effective_trusted_proxy_count(request: Request) -> int:
+    """Resolve effective trusted hop count, enforcing PROXY_ORIGIN_SECRET when set."""
+    trusted = get_trusted_proxy_count()
+    secret = os.environ.get(PROXY_ORIGIN_SECRET_ENV, "").strip()
+    if secret:
+        provided = request.headers.get(PROXY_ORIGIN_SECRET_HEADER, "")
+        if not provided or not hmac.compare_digest(provided, secret):
+            return get_direct_trusted_proxy_count(trusted)
+    return trusted
 
 
 def get_client_key(request: Request) -> str:
@@ -104,19 +162,31 @@ def get_client_key(request: Request) -> str:
     """
     peer = request.client.host if request.client else None
 
-    trusted = get_trusted_proxy_count()
+    trusted = _get_effective_trusted_proxy_count(request)
     if trusted == 0:
         return peer or UNKNOWN_CLIENT_KEY
 
-    entries = [
-        entry.strip()
-        for entry in request.headers.get("x-forwarded-for", "").split(",")
-        if entry.strip()
-    ]
+    entries = _extract_forwarded_for_entries(request)
     index = len(entries) - trusted
     if index < 0:
         return UNKNOWN_CLIENT_KEY
     return entries[index]
+
+
+_limiter_reset_callbacks = []
+
+
+def register_limiter_reset_callback(callback) -> None:
+    """Register a hook invoked whenever limiter.reset() clears rate-limit state."""
+    if callback not in _limiter_reset_callbacks:
+        _limiter_reset_callbacks.append(callback)
+
+
+class _AppLimiter(Limiter):
+    def reset(self) -> None:
+        super().reset()
+        for callback in list(_limiter_reset_callbacks):
+            callback()
 
 
 # NOTE (storage): slowapi's default storage is in-process memory, so with the
@@ -125,7 +195,7 @@ def get_client_key(request: Request) -> str:
 # zeroes the counters. Enforcing a true cross-worker limit needs shared storage
 # (Redis); the remediation plan deliberately does not add that dependency, so the
 # caveat lives here until it does.
-limiter = Limiter(key_func=get_client_key)
+limiter = _AppLimiter(key_func=get_client_key)
 
 
 def get_current_user(request: Request):

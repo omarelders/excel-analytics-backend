@@ -6,7 +6,7 @@ Create Date: 2026-10-07
 
 """
 from typing import Sequence, Union
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy import inspect, text
 
@@ -26,6 +26,13 @@ SESSION_TOKEN_HASH_LENGTH = 64
 TABLES_CREATED_BY_THIS_REVISION = ("users", "user_sessions", "push_subscriptions")
 
 
+def _is_offline() -> bool:
+    try:
+        return bool(context.is_offline_mode())
+    except Exception:
+        return False
+
+
 def table_exists(conn, table_name):
     """Check if a table exists in the database.
 
@@ -37,6 +44,8 @@ def table_exists(conn, table_name):
     "users table already exists". The inspector resolves through the connection's
     own current schema, so it only ever sees what this connection can see.
     """
+    if _is_offline():
+        return False
     return bool(inspect(conn).has_table(table_name))
 
 
@@ -46,6 +55,8 @@ def column_exists(conn, table_name, column_name):
     False when the table does not exist at all, so callers can check a table and its
     column independently without the inspector raising.
     """
+    if _is_offline():
+        return False
     if not inspect(conn).has_table(table_name):
         return False
     return any(column["name"] == column_name for column in inspect(conn).get_columns(table_name))
@@ -66,6 +77,10 @@ def invalidate_legacy_sessions(conn):
     token shape would leave any legacy plaintext token that happens to be 64
     characters long behind as a dead row while the migration still reported success.
     """
+    if _is_offline():
+        op.execute(text("DELETE FROM user_sessions"))
+        return 0
+
     if not inspect(conn).has_table("user_sessions"):
         print("[MIGRATION] user_sessions table does not exist - no sessions to invalidate")
         return 0
@@ -183,12 +198,12 @@ def downgrade() -> None:
     """
     conn = op.get_bind()
 
-    if not table_exists(conn, "users"):
+    if not _is_offline() and not table_exists(conn, "users"):
         print("[MIGRATION] users table does not exist - nothing to reverse")
         return
 
     for column_name in ("role", "is_admin"):
-        if column_exists(conn, "users", column_name):
+        if _is_offline() or column_exists(conn, "users", column_name):
             op.drop_column("users", column_name)
             print(f"[MIGRATION] Dropped {column_name} column from users")
         else:
